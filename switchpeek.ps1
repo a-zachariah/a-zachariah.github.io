@@ -1,5 +1,11 @@
 # Run in an elevated Windows PowerShell console or Windows Terminal.
+param(
+    [ValidateRange(0, 86400)]
+    [int] $ScanSeconds = 0
+)
+
 & {
+    param([int] $ScanSeconds)
     $ErrorActionPreference = 'Stop'
     if ($env:OS -ne 'Windows_NT') {
         throw 'This scanner requires Windows with the Pktmon streaming API.'
@@ -16,8 +22,8 @@
         $identity.Dispose()
     }
 
-    if ([Console]::IsInputRedirected -or $Host.Name -ne 'ConsoleHost') {
-        throw 'Run this in an interactive PowerShell console or Windows Terminal.'
+    if ($ScanSeconds -eq 0 -and ([Console]::IsInputRedirected -or $Host.Name -ne 'ConsoleHost')) {
+        throw 'This shell does not support interactive scanning. Use -ScanSeconds to run a timed scan.'
     }
 
     # PowerShell cannot replace an Add-Type definition in an existing process.
@@ -432,31 +438,41 @@ namespace PktmonNeighbors.V2
 '@
     }
 
-    Write-Host 'Press Space to scan. Press Esc to exit.'
-    do {
-        $key = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown').VirtualKeyCode
-        if ($key -eq 27) { return }
-    } until ($key -eq 32)
+    if ($ScanSeconds -eq 0) {
+        Write-Host 'Press Space to scan. Press Esc to exit.'
+        do {
+            $key = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown').VirtualKeyCode
+            if ($key -eq 27) { return }
+        } until ($key -eq 32)
 
-    # Consume the first Space's key-up before allowing Space to stop the scan.
-    do {
-        $key = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyUp').VirtualKeyCode
-    } until ($key -eq 32)
+        # Consume the first Space's key-up before allowing Space to stop the scan.
+        do {
+            $key = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyUp').VirtualKeyCode
+        } until ($key -eq 32)
+    }
 
     $counts = @{ CDP = 0; LLDP = 0 }
     $capture = [PktmonNeighbors.V2.Capture]::new()
     try {
-        Write-Host 'Scanning for CDP and LLDP. Press Space to stop.'
-        $stopping = $false
+        if ($ScanSeconds -gt 0) {
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            Write-Host "Scanning for CDP and LLDP for $ScanSeconds seconds."
+        }
+        else {
+            Write-Host 'Scanning for CDP and LLDP. Press Space to stop.'
+        }
+
         do {
-            while ($Host.UI.RawUI.KeyAvailable) {
+            $stopping = $ScanSeconds -gt 0 -and $timer.Elapsed.TotalSeconds -ge $ScanSeconds
+            while ($ScanSeconds -eq 0 -and $Host.UI.RawUI.KeyAvailable) {
                 $key = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown').VirtualKeyCode
                 if ($key -eq 32 -or $key -eq 27) {
                     $stopping = $true
-                    $capture.Stop()
                     break
                 }
             }
+
+            if ($stopping) { $capture.Stop() }
 
             $neighbors = $capture.Snapshot()
             foreach ($protocol in @('CDP', 'LLDP')) {
@@ -522,4 +538,4 @@ namespace PktmonNeighbors.V2
             SourceMAC = $_.SourceMAC
         }
     } | Format-Table -AutoSize -Wrap | Out-Host
-}
+} -ScanSeconds $ScanSeconds
