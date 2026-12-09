@@ -444,11 +444,6 @@ namespace PktmonNeighbors.V2
             $key = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown').VirtualKeyCode
             if ($key -eq 27) { return }
         } until ($key -eq 32)
-
-        # Consume the first Space's key-up before allowing Space to stop the scan.
-        do {
-            $key = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyUp').VirtualKeyCode
-        } until ($key -eq 32)
     }
 
     $counts = @{ CDP = 0; LLDP = 0 }
@@ -459,6 +454,9 @@ namespace PktmonNeighbors.V2
             Write-Host "Scanning for CDP and LLDP for $ScanSeconds seconds."
         }
         else {
+            # Allow the starting Space press and any auto-repeat to settle.
+            # Some remote terminals forward key-down events only.
+            $spaceQuietTime = [Diagnostics.Stopwatch]::StartNew()
             Write-Host 'Scanning for CDP and LLDP. Press Space to stop.'
         }
 
@@ -466,10 +464,11 @@ namespace PktmonNeighbors.V2
             $stopping = $ScanSeconds -gt 0 -and $timer.Elapsed.TotalSeconds -ge $ScanSeconds
             while ($ScanSeconds -eq 0 -and $Host.UI.RawUI.KeyAvailable) {
                 $key = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown').VirtualKeyCode
-                if ($key -eq 32 -or $key -eq 27) {
+                if ($key -eq 27 -or ($key -eq 32 -and $spaceQuietTime.ElapsedMilliseconds -ge 750)) {
                     $stopping = $true
                     break
                 }
+                if ($key -eq 32) { $spaceQuietTime.Restart() }
             }
 
             if ($stopping) { $capture.Stop() }
