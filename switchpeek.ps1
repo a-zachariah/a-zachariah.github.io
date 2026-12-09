@@ -1,0 +1,525 @@
+# Run in an elevated Windows PowerShell console or Windows Terminal.
+& {
+    $ErrorActionPreference = 'Stop'
+    if ($env:OS -ne 'Windows_NT') {
+        throw 'This scanner requires Windows with the Pktmon streaming API.'
+    }
+
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+        if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw 'Open PowerShell as Administrator and run the scanner again.'
+        }
+    }
+    finally {
+        $identity.Dispose()
+    }
+
+    if ([Console]::IsInputRedirected -or $Host.Name -ne 'ConsoleHost') {
+        throw 'Run this in an interactive PowerShell console or Windows Terminal.'
+    }
+
+    # PowerShell cannot replace an Add-Type definition in an existing process.
+    if (-not ('PktmonNeighbors.V2.Capture' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Concurrent;
+using System.Net;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace PktmonNeighbors.V2
+{
+    public sealed class Neighbor
+    {
+        public string Protocol { get; internal set; }
+        public string Device { get; internal set; }
+        public string Chassis { get; internal set; }
+        public string Port { get; internal set; }
+        public string ManagementIP { get; internal set; }
+        public string SourceMAC { get; internal set; }
+        public int Component { get; internal set; }
+        public string Key { get; internal set; }
+    }
+
+    public static class Decoder
+    {
+        private static int U16(byte[] frame, int p)
+        {
+            return (frame[p] << 8) | frame[p + 1];
+        }
+
+        private static string DisplayText(byte[] frame, int p, int length)
+        {
+            string value = Encoding.UTF8.GetString(frame, p, length).TrimEnd('\0');
+            StringBuilder clean = new StringBuilder(value.Length);
+            foreach (char c in value)
+                clean.Append(char.IsControl(c) || char.IsWhiteSpace(c) ||
+                    char.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.Format ? ' ' : c);
+            return clean.ToString().Trim();
+        }
+
+        private static string Identifier(byte[] frame, int p, int length, int macSubtype, int networkSubtype)
+        {
+            int subtype = frame[p];
+            if (subtype == macSubtype && length == 7)
+                return BitConverter.ToString(frame, p + 1, 6);
+            if (subtype == networkSubtype && length > 2)
+                return Address(frame, p + 2, length - 2, frame[p + 1])
+                    ?? BitConverter.ToString(frame, p + 1, length - 1);
+            return DisplayText(frame, p + 1, length - 1);
+        }
+
+        private static string Address(byte[] frame, int p, int length, int family)
+        {
+            if ((family != 1 || length != 4) && (family != 2 || length != 16))
+                return null;
+            byte[] bytes = new byte[length];
+            Array.Copy(frame, p, bytes, 0, length);
+            return new IPAddress(bytes).ToString();
+        }
+
+        private static string CdpAddress(byte[] frame, int p, int end)
+        {
+            if (end - p < 4)
+                return null;
+
+            uint count = ((uint)U16(frame, p) << 16) | (uint)U16(frame, p + 2);
+            p += 4;
+            while (count-- > 0 && end - p >= 4)
+            {
+                int encoding = frame[p++];
+                int protocolLength = frame[p++];
+                if (protocolLength > end - p - 2)
+                    return null;
+
+                int family = 0;
+                if (encoding == 1 && protocolLength == 1 && frame[p] == 0xcc)
+                    family = 1;
+                if (encoding == 2 && protocolLength == 8 &&
+                    frame[p] == 0xaa && frame[p + 1] == 0xaa && frame[p + 2] == 3 &&
+                    frame[p + 3] == 0 && frame[p + 4] == 0 && frame[p + 5] == 0 &&
+                    U16(frame, p + 6) == 0x86dd)
+                    family = 2;
+
+                p += protocolLength;
+                int length = U16(frame, p);
+                p += 2;
+                if (length > end - p)
+                    return null;
+                string address = Address(frame, p, length, family);
+                if (address != null)
+                    return address;
+                p += length;
+            }
+            return null;
+        }
+
+        public static Neighbor Read(byte[] frame, int component)
+        {
+            if (frame.Length < 14)
+                return null;
+
+            int p = 14;
+            int etherType = U16(frame, 12);
+            while (etherType == 0x8100 || etherType == 0x88a8 || etherType == 0x9100)
+            {
+                if (frame.Length - p < 4)
+                    return null;
+                etherType = U16(frame, p + 2);
+                p += 4;
+            }
+
+            Neighbor neighbor = new Neighbor {
+                Component = component,
+                SourceMAC = BitConverter.ToString(frame, 6, 6)
+            };
+
+            string identity;
+            if (etherType == 0x88cc)
+            {
+                neighbor.Protocol = "LLDP";
+                identity = ReadLldp(frame, p, neighbor);
+            }
+            else if (etherType >= 12 && etherType <= 1500 && etherType <= frame.Length - p &&
+                     frame[0] == 0x01 && frame[1] == 0 && frame[2] == 0x0c &&
+                     frame[3] == 0xcc && frame[4] == 0xcc && frame[5] == 0xcc &&
+                     U16(frame, p) == 0xaaaa && U16(frame, p + 2) == 0x0300 &&
+                     U16(frame, p + 4) == 0x000c && U16(frame, p + 6) == 0x2000)
+            {
+                neighbor.Protocol = "CDP";
+                identity = ReadCdp(frame, p + 8, p + etherType, neighbor);
+            }
+            else
+            {
+                return null;
+            }
+
+            if (identity == null)
+                return null;
+
+            neighbor.Key = neighbor.Protocol + "/" + identity;
+            return neighbor;
+        }
+
+        private static string ReadLldp(byte[] frame, int p, Neighbor neighbor)
+        {
+            string chassisKey = null;
+            string portKey = null;
+            bool ttlPresent = false;
+            while (frame.Length - p >= 2)
+            {
+                int header = U16(frame, p);
+                int kind = header >> 9;
+                int length = header & 0x1ff;
+                p += 2;
+                if (length > frame.Length - p)
+                    return null;
+                switch (kind)
+                {
+                    case 0:
+                        return length == 0 && ttlPresent && chassisKey != null && portKey != null
+                            ? chassisKey + "/" + portKey : null;
+                    case 1:
+                        if (length < 2) return null;
+                        neighbor.Chassis = Identifier(frame, p, length, 4, 5);
+                        chassisKey = BitConverter.ToString(frame, p, length);
+                        break;
+                    case 2:
+                        if (length < 2) return null;
+                        neighbor.Port = Identifier(frame, p, length, 3, 4);
+                        portKey = BitConverter.ToString(frame, p, length);
+                        break;
+                    case 3:
+                        if (length != 2 || U16(frame, p) == 0) return null;
+                        ttlPresent = true;
+                        break;
+                    case 5:
+                        neighbor.Device = DisplayText(frame, p, length);
+                        break;
+                    case 8:
+                        if (neighbor.ManagementIP == null && length >= 2 &&
+                            frame[p] >= 2 && frame[p] <= length - 1)
+                            neighbor.ManagementIP = Address(frame, p + 2, frame[p] - 1, frame[p + 1]);
+                        break;
+                }
+                p += length;
+            }
+            return null;
+        }
+
+        private static string ReadCdp(byte[] frame, int p, int end, Neighbor neighbor)
+        {
+            if ((frame[p] != 1 && frame[p] != 2) || frame[p + 1] == 0)
+                return null;
+            p += 4;
+            string deviceKey = null;
+            string portKey = null;
+            string advertisedAddress = null;
+            while (end - p >= 4)
+            {
+                int kind = U16(frame, p);
+                int length = U16(frame, p + 2) - 4;
+                p += 4;
+                if (length < 0 || length > end - p)
+                    return null;
+                switch (kind)
+                {
+                    case 1:
+                        neighbor.Device = DisplayText(frame, p, length);
+                        deviceKey = BitConverter.ToString(frame, p, length);
+                        break;
+                    case 2:
+                        advertisedAddress = CdpAddress(frame, p, p + length);
+                        break;
+                    case 3:
+                        neighbor.Port = DisplayText(frame, p, length);
+                        portKey = BitConverter.ToString(frame, p, length);
+                        break;
+                    case 0x16:
+                        neighbor.ManagementIP = CdpAddress(frame, p, p + length);
+                        break;
+                }
+                p += length;
+            }
+
+            neighbor.ManagementIP = neighbor.ManagementIP ?? advertisedAddress;
+            return p == end && !String.IsNullOrEmpty(deviceKey) && !String.IsNullOrEmpty(portKey)
+                ? deviceKey + "/" + portKey : null;
+        }
+    }
+
+    public sealed class Capture : IDisposable
+    {
+        private const string Library = "PktMonApi.dll";
+        private readonly DataCallback onData;
+        private readonly EventCallback onEvent;
+        private readonly ConcurrentDictionary<string, Neighbor> neighbors =
+            new ConcurrentDictionary<string, Neighbor>(StringComparer.Ordinal);
+        private IntPtr monitor;
+        private IntPtr session;
+        private IntPtr stream;
+        private bool active;
+        private volatile bool failed;
+
+        public bool Failed { get { return failed; } }
+        public Neighbor[] Snapshot()
+        {
+            return new System.Collections.Generic.List<Neighbor>(neighbors.Values).ToArray();
+        }
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate void DataCallback(IntPtr context, ref DataDescriptor data);
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate void EventCallback(IntPtr context, IntPtr info, int kind);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct DataDescriptor
+        {
+            public IntPtr Data;
+            public uint DataSize, MetadataOffset, PacketOffset, PacketLength, MissedWrites, MissedReads;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct StreamConfiguration
+        {
+            public IntPtr Context;
+            public EventCallback OnEvent;
+            public DataCallback OnData;
+            public ushort BufferMultiplier, TruncationSize;
+        }
+
+        [DllImport(Library, ExactSpelling = true)]
+        private static extern int PacketMonitorInitialize(uint version, IntPtr reserved, out IntPtr handle);
+        [DllImport(Library, ExactSpelling = true, CharSet = CharSet.Unicode)]
+        private static extern int PacketMonitorCreateLiveSession(IntPtr handle, string name, out IntPtr session);
+        [DllImport(Library, ExactSpelling = true)]
+        private static extern int PacketMonitorCreateRealtimeStream(IntPtr handle, ref StreamConfiguration configuration, out IntPtr stream);
+        [DllImport(Library, ExactSpelling = true)]
+        private static extern int PacketMonitorAttachOutputToSession(IntPtr session, IntPtr stream);
+        [DllImport(Library, ExactSpelling = true)]
+        private static extern int PacketMonitorSetSessionActive(IntPtr session, byte active);
+        [DllImport(Library, ExactSpelling = true)]
+        private static extern void PacketMonitorCloseRealtimeStream(IntPtr stream);
+        [DllImport(Library, ExactSpelling = true)]
+        private static extern void PacketMonitorCloseSessionHandle(IntPtr session);
+        [DllImport(Library, ExactSpelling = true)]
+        private static extern void PacketMonitorUninitialize(IntPtr handle);
+
+        public Capture()
+        {
+            onData = Receive;
+            onEvent = HandleEvent;
+            try
+            {
+                Check(PacketMonitorInitialize(0x00010000, IntPtr.Zero, out monitor), "Initialize Pktmon");
+                Check(PacketMonitorCreateLiveSession(monitor, "Neighbor scan " + Guid.NewGuid(), out session), "Create Pktmon session");
+                StreamConfiguration settings = new StreamConfiguration {
+                    OnData = onData, OnEvent = onEvent, BufferMultiplier = 10, TruncationSize = 2048
+                };
+                Check(PacketMonitorCreateRealtimeStream(monitor, ref settings, out stream), "Create Pktmon stream");
+                Check(PacketMonitorAttachOutputToSession(session, stream), "Attach Pktmon stream");
+                Check(PacketMonitorSetSessionActive(session, 1), "Start Pktmon capture");
+                active = true;
+            }
+            catch (Exception ex)
+            {
+                Dispose();
+                if (ex is DllNotFoundException || ex is EntryPointNotFoundException)
+                    throw new PlatformNotSupportedException("This Windows build does not expose the Pktmon streaming API.", ex);
+                throw;
+            }
+        }
+
+        private static void Check(int result, string operation)
+        {
+            if (result < 0)
+                throw new InvalidOperationException(operation + " failed (0x" + result.ToString("X8") + ").",
+                    Marshal.GetExceptionForHR(result));
+        }
+
+        private void HandleEvent(IntPtr context, IntPtr info, int kind)
+        {
+            if (kind == 2)
+                failed = true;
+        }
+
+        private void Receive(IntPtr context, ref DataDescriptor data)
+        {
+            try
+            {
+                // The metadata identifies receive events at a network interface (Rx)
+                // and distinguishes Ethernet frames from other payload formats.
+                if (data.Data == IntPtr.Zero || data.DataSize < 18 ||
+                    data.MetadataOffset > data.DataSize - 18 ||
+                    data.PacketOffset > data.DataSize || data.PacketLength < 14 ||
+                    data.PacketLength > 2048 || data.PacketLength > data.DataSize - data.PacketOffset ||
+                    data.DataSize > Int32.MaxValue)
+                    return;
+
+                IntPtr metadata = IntPtr.Add(data.Data, (int)data.MetadataOffset);
+                if (Marshal.ReadInt16(metadata, 12) != 3 || Marshal.ReadInt16(metadata, 14) != 1)
+                    return;
+                int component = (ushort)Marshal.ReadInt16(metadata, 16);
+                IntPtr packet = IntPtr.Add(data.Data, (int)data.PacketOffset);
+                if (!IsDiscoveryDestination(packet))
+                    return;
+
+                byte[] frame = new byte[(int)data.PacketLength];
+                Marshal.Copy(packet, frame, 0, frame.Length);
+                Neighbor neighbor = Decoder.Read(frame, component);
+                if (neighbor != null)
+                    neighbors[neighbor.Key + "/" + component] = neighbor;
+            }
+            catch (Exception)
+            {
+                // Managed exceptions must not cross the native callback boundary.
+                failed = true;
+            }
+        }
+
+        private static bool IsDiscoveryDestination(IntPtr packet)
+        {
+            if (Marshal.ReadByte(packet, 0) != 1)
+                return false;
+            int second = Marshal.ReadByte(packet, 1);
+            int third = Marshal.ReadByte(packet, 2);
+            int last = Marshal.ReadByte(packet, 5);
+            if (second == 0 && third == 0x0c && last == 0xcc)
+                return Marshal.ReadByte(packet, 3) == 0xcc && Marshal.ReadByte(packet, 4) == 0xcc;
+            return second == 0x80 && third == 0xc2 &&
+                Marshal.ReadByte(packet, 3) == 0 && Marshal.ReadByte(packet, 4) == 0 &&
+                (last == 0 || last == 3 || last == 0x0e);
+        }
+
+        public void Stop()
+        {
+            if (active)
+            {
+                Check(PacketMonitorSetSessionActive(session, 0), "Stop Pktmon capture");
+                active = false;
+            }
+        }
+
+        public void Dispose()
+        {
+            if (active)
+            {
+                PacketMonitorSetSessionActive(session, 0);
+                active = false;
+            }
+            if (stream != IntPtr.Zero)
+            {
+                PacketMonitorCloseRealtimeStream(stream);
+                stream = IntPtr.Zero;
+            }
+            if (session != IntPtr.Zero)
+            {
+                PacketMonitorCloseSessionHandle(session);
+                session = IntPtr.Zero;
+            }
+            if (monitor != IntPtr.Zero)
+            {
+                PacketMonitorUninitialize(monitor);
+                monitor = IntPtr.Zero;
+            }
+            GC.KeepAlive(onData);
+            GC.KeepAlive(onEvent);
+        }
+    }
+}
+'@
+    }
+
+    Write-Host 'Press Space to scan. Press Esc to exit.'
+    do {
+        $key = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown').VirtualKeyCode
+        if ($key -eq 27) { return }
+    } until ($key -eq 32)
+
+    # Consume the first Space's key-up before allowing Space to stop the scan.
+    do {
+        $key = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyUp').VirtualKeyCode
+    } until ($key -eq 32)
+
+    $counts = @{ CDP = 0; LLDP = 0 }
+    $capture = [PktmonNeighbors.V2.Capture]::new()
+    try {
+        Write-Host 'Scanning for CDP and LLDP. Press Space to stop.'
+        $stopping = $false
+        do {
+            while ($Host.UI.RawUI.KeyAvailable) {
+                $key = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown').VirtualKeyCode
+                if ($key -eq 32 -or $key -eq 27) {
+                    $stopping = $true
+                    $capture.Stop()
+                    break
+                }
+            }
+
+            $neighbors = $capture.Snapshot()
+            foreach ($protocol in @('CDP', 'LLDP')) {
+                $count = @($neighbors | Where-Object Protocol -eq $protocol | Group-Object Key).Count
+                if ($count -gt $counts[$protocol]) {
+                    $noun = 'neighbors'
+                    if ($count -eq 1) { $noun = 'neighbor' }
+                    Write-Host "$count $protocol $noun found"
+                    $counts[$protocol] = $count
+                }
+            }
+
+            if ($capture.Failed) {
+                Write-Warning 'The Pktmon stream was interrupted. Showing results collected so far.'
+                break
+            }
+            if (-not $stopping) { Start-Sleep -Milliseconds 100 }
+        } until ($stopping)
+    }
+    finally {
+        $capture.Dispose()
+    }
+
+    $neighbors = $capture.Snapshot()
+    if ($neighbors.Length -eq 0) {
+        Write-Host 'No CDP or LLDP neighbors found. The switch may need more time to send an advertisement.'
+        return
+    }
+
+    $adapters = @{}
+    $pktmon = Join-Path ([Environment]::SystemDirectory) 'pktmon.exe'
+    if (Test-Path -LiteralPath $pktmon) {
+        try {
+            foreach ($line in (& $pktmon list 2>$null)) {
+                if ($line -match '^\s*(\d+)\s+(?:[\da-f]{2}[:-]){5}[\da-f]{2}\s+(.+?)\s*$') {
+                    $adapters[[int]$Matches[1]] = $Matches[2]
+                }
+            }
+        }
+        catch {
+            Write-Verbose "Could not look up Pktmon adapter names. $_"
+        }
+    }
+
+    $uniqueNeighbors = $neighbors | Group-Object Key | ForEach-Object {
+        $observations = @($_.Group | Sort-Object Component)
+        $namedAdapter = $observations | Where-Object { $adapters.ContainsKey($_.Component) } |
+            Select-Object -First 1
+        if ($namedAdapter) { $namedAdapter } else { $observations[0] }
+    }
+
+    $uniqueNeighbors | Sort-Object Protocol, Component, Device, Port | ForEach-Object {
+        $adapter = $adapters[$_.Component]
+        if (-not $adapter) { $adapter = 'Pktmon component {0}' -f $_.Component }
+        $device = $_.Device
+        if (-not $device) { $device = $_.Chassis }
+        [pscustomobject]@{
+            Protocol = $_.Protocol
+            Adapter = $adapter
+            Device = $device
+            Port = $_.Port
+            ManagementIP = $_.ManagementIP
+            SourceMAC = $_.SourceMAC
+        }
+    } | Format-Table -AutoSize -Wrap | Out-Host
+}
