@@ -441,9 +441,9 @@ namespace PktmonNeighbors.V2
     if ($ScanSeconds -eq 0) {
         Write-Host 'Press Space to scan. Press Esc to exit.'
         do {
-            $key = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown').VirtualKeyCode
-            if ($key -eq 27) { return }
-        } until ($key -eq 32)
+            $key = [Console]::ReadKey($true).Key
+            if ($key -eq [ConsoleKey]::Escape) { return }
+        } until ($key -eq [ConsoleKey]::Spacebar)
     }
 
     $counts = @{ CDP = 0; LLDP = 0 }
@@ -462,13 +462,16 @@ namespace PktmonNeighbors.V2
 
         do {
             $stopping = $ScanSeconds -gt 0 -and $timer.Elapsed.TotalSeconds -ge $ScanSeconds
-            while ($ScanSeconds -eq 0 -and $Host.UI.RawUI.KeyAvailable) {
-                $key = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown').VirtualKeyCode
-                if ($key -eq 27 -or ($key -eq 32 -and $spaceQuietTime.ElapsedMilliseconds -ge 750)) {
+            # Poll with the same console API used to read the key, so key-up
+            # records cannot send the scan loop into a blocking key-down read.
+            while ($ScanSeconds -eq 0 -and [Console]::KeyAvailable) {
+                $key = [Console]::ReadKey($true).Key
+                if ($key -eq [ConsoleKey]::Escape -or
+                    ($key -eq [ConsoleKey]::Spacebar -and $spaceQuietTime.ElapsedMilliseconds -ge 750)) {
                     $stopping = $true
                     break
                 }
-                if ($key -eq 32) { $spaceQuietTime.Restart() }
+                if ($key -eq [ConsoleKey]::Spacebar) { $spaceQuietTime.Restart() }
             }
 
             if ($stopping) { $capture.Stop() }
