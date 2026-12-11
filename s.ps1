@@ -3,7 +3,7 @@
     param([string] $LauncherPath)
 
     $ErrorActionPreference = 'Stop'
-    $scannerUri = 'https://YOURNAME.github.io/switchpeek.ps1'
+    $scannerUri = 'https://a-zachariah.github.io/switchpeek.ps1'
 
     if ($env:OS -ne 'Windows_NT') {
         throw 'SwitchPeek requires Windows.'
