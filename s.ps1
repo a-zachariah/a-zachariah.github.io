@@ -25,6 +25,8 @@
 
         $ErrorActionPreference = 'Stop'
         $Host.UI.RawUI.WindowTitle = 'SwitchPeek'
+        $Host.UI.RawUI.BackgroundColor = [ConsoleColor]::Black
+        $Host.UI.RawUI.ForegroundColor = [ConsoleColor]::Gray
         $downloadedScanner = $null
 
         while ($true) {
