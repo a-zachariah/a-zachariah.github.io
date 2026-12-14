@@ -27,7 +27,7 @@ param(
     }
 
     # PowerShell cannot replace an Add-Type definition in an existing process.
-    if (-not ('PktmonNeighbors.V4.Capture' -as [type])) {
+    if (-not ('PktmonNeighbors.V5.Capture' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Concurrent;
@@ -35,7 +35,7 @@ using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
 
-namespace PktmonNeighbors.V4
+namespace PktmonNeighbors.V5
 {
     public sealed class Neighbor
     {
@@ -45,6 +45,7 @@ namespace PktmonNeighbors.V4
         public string Port { get; internal set; }
         public string PortDescription { get; internal set; }
         public int? PortVlanId { get; internal set; }
+        public int? NativeVlanId { get; internal set; }
         public string VoiceVlan { get; internal set; }
         public string ManagementIP { get; internal set; }
         public string SourceMAC { get; internal set; }
@@ -281,6 +282,22 @@ namespace PktmonNeighbors.V4
                         neighbor.Port = DisplayText(frame, p, length);
                         portKey = BitConverter.ToString(frame, p, length);
                         break;
+                    case 0x0a: // Native VLAN
+                        if (length == 2)
+                        {
+                            int vid = U16(frame, p);
+                            if (vid >= 1 && vid <= 4094)
+                                neighbor.NativeVlanId = vid;
+                        }
+                        break;
+                    case 0x0e: // VoIP VLAN Reply: appliance type followed by VLAN ID
+                        if (length == 3)
+                        {
+                            int vid = U16(frame, p + 1);
+                            if (vid >= 1 && vid <= 4094)
+                                neighbor.VoiceVlan = vid.ToString();
+                        }
+                        break;
                     case 0x16:
                         neighbor.ManagementIP = CdpAddress(frame, p, p + length);
                         break;
@@ -485,7 +502,7 @@ namespace PktmonNeighbors.V4
     }
 
     $counts = @{ CDP = 0; LLDP = 0 }
-    $capture = [PktmonNeighbors.V4.Capture]::new()
+    $capture = [PktmonNeighbors.V5.Capture]::new()
     try {
         if ($ScanSeconds -gt 0) {
             $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -581,6 +598,7 @@ namespace PktmonNeighbors.V4
                 'Mgmt IP' = $_.ManagementIP
                 'Port Description' = $_.PortDescription
                 'Port VLAN' = $_.PortVlanId
+                'Native VLAN' = $_.NativeVlanId
                 'Voice VLAN' = $_.VoiceVlan
                 'Source MAC' = $_.SourceMAC
             }
@@ -589,7 +607,7 @@ namespace PktmonNeighbors.V4
 
         foreach ($row in $rows) {
             Write-Host ('  {0} ({1}, port {2})' -f $row.Device, $row.Proto, $row.Port)
-            foreach ($label in 'Port Description', 'Port VLAN', 'Voice VLAN', 'Source MAC') {
+            foreach ($label in 'Port Description', 'Port VLAN', 'Native VLAN', 'Voice VLAN', 'Source MAC') {
                 $value = $row.$label
                 if ($null -ne $value -and $value -ne '') {
                     Write-Host ('    {0}: {1}' -f $label, $value)
