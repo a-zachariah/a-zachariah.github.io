@@ -75,9 +75,13 @@ $menu
 } `$path `$uri
 "@
     $encodedCommand = [Convert]::ToBase64String($encoding.GetBytes($command))
+    $systemDirectory = [Environment]::SystemDirectory
+    $powerShellPath = Join-Path $systemDirectory 'WindowsPowerShell\v1.0\powershell.exe'
+
+    # Start the console host explicitly so Windows Terminal does not take over.
     $launch = @{
-        FilePath = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
-        ArgumentList = @('-NoLogo', '-NoProfile', '-EncodedCommand', $encodedCommand)
+        FilePath = Join-Path $systemDirectory 'conhost.exe'
+        ArgumentList = '"{0}" -NoLogo -NoProfile -EncodedCommand {1}' -f $powerShellPath, $encodedCommand
         WindowStyle = 'Normal'
     }
 
