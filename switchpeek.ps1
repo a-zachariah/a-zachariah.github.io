@@ -564,21 +564,37 @@ namespace PktmonNeighbors.V4
         if ($namedAdapter) { $namedAdapter } else { $observations[0] }
     }
 
-    $uniqueNeighbors | Sort-Object Protocol, Component, Device, Port | ForEach-Object {
-        $adapter = $adapters[$_.Component]
-        if (-not $adapter) { $adapter = 'Pktmon component {0}' -f $_.Component }
-        $device = $_.Device
-        if (-not $device) { $device = $_.Chassis }
-        [pscustomobject]@{
-            Protocol = $_.Protocol
-            Adapter = $adapter
-            Device = $device
-            Port = $_.Port
-            'Port Description' = $_.PortDescription
-            'Port VLAN' = $_.PortVlanId
-            'Voice VLAN' = $_.VoiceVlan
-            ManagementIP = $_.ManagementIP
-            SourceMAC = $_.SourceMAC
+    foreach ($group in ($uniqueNeighbors | Sort-Object Component | Group-Object Component)) {
+        $component = $group.Group[0].Component
+        $adapter = $adapters[$component]
+        if (-not $adapter) { $adapter = 'Pktmon component {0}' -f $component }
+        Write-Host ''
+        Write-Host "Adapter: $adapter"
+
+        $rows = @($group.Group | Sort-Object Protocol, Device, Port | ForEach-Object {
+            $device = $_.Device
+            if (-not $device) { $device = $_.Chassis }
+            [pscustomobject]@{
+                Proto = $_.Protocol
+                Device = $device
+                Port = $_.Port
+                'Mgmt IP' = $_.ManagementIP
+                'Port Description' = $_.PortDescription
+                'Port VLAN' = $_.PortVlanId
+                'Voice VLAN' = $_.VoiceVlan
+                'Source MAC' = $_.SourceMAC
+            }
+        })
+        $rows | Format-Table -Property Proto, Device, Port, 'Mgmt IP' -AutoSize -Wrap | Out-Host
+
+        foreach ($row in $rows) {
+            Write-Host ('  {0} ({1}, port {2})' -f $row.Device, $row.Proto, $row.Port)
+            foreach ($label in 'Port Description', 'Port VLAN', 'Voice VLAN', 'Source MAC') {
+                $value = $row.$label
+                if ($null -ne $value -and $value -ne '') {
+                    Write-Host ('    {0}: {1}' -f $label, $value)
+                }
+            }
         }
-    } | Format-Table -AutoSize -Wrap | Out-Host
+    }
 } -ScanSeconds $ScanSeconds
