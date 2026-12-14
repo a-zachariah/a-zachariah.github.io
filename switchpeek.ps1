@@ -29,7 +29,7 @@ param(
     }
 
     # PowerShell cannot replace an Add-Type definition in an existing process.
-    if (-not ('PktmonNeighbors.V6.Capture' -as [type])) {
+    if (-not ('PktmonNeighbors.V7.Capture' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Concurrent;
@@ -37,7 +37,7 @@ using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
 
-namespace PktmonNeighbors.V6
+namespace PktmonNeighbors.V7
 {
     public sealed class Neighbor
     {
@@ -578,9 +578,25 @@ namespace PktmonNeighbors.V6
             observation.Direction = (ushort)Marshal.ReadInt16(metadata, 12);
             observation.Component = (ushort)Marshal.ReadInt16(metadata, 16);
             observation.Edge = (ushort)Marshal.ReadInt16(metadata, 18);
-            observation.DropReason = unchecked((uint)Marshal.ReadInt32(metadata, 24));
-            observation.DropLocation = unchecked((uint)Marshal.ReadInt32(metadata, 28));
+            ReadDropMetadata(metadata, observation);
             packets.Enqueue(observation);
+        }
+
+        public static void ReadDropMetadata(IntPtr metadata, PacketObservation observation)
+        {
+            // Some Windows builds stream these fields without the two bytes
+            // of padding in the documented layout. Use the drop-location
+            // facility marker to distinguish a location from adjacent fields.
+            uint location = unchecked((uint)Marshal.ReadInt32(metadata, 28));
+            int reasonOffset = 24;
+            if ((location & 0xffff0000u) != 0xe0000000u)
+            {
+                location = unchecked((uint)Marshal.ReadInt32(metadata, 26));
+                reasonOffset = 22;
+                if ((location & 0xffff0000u) != 0xe0000000u) return;
+            }
+            observation.DropLocation = location;
+            observation.DropReason = unchecked((uint)Marshal.ReadInt32(metadata, reasonOffset));
         }
 
         private static bool IsDiscoveryDestination(IntPtr packet)
@@ -652,7 +668,7 @@ namespace PktmonNeighbors.V6
     }
 
     $counts = @{ CDP = 0; LLDP = 0 }
-    $capture = [PktmonNeighbors.V6.Capture]::new($TracePort)
+    $capture = [PktmonNeighbors.V7.Capture]::new($TracePort)
     try {
         $activity = 'Scanning for CDP and LLDP'
         if ($TracePort -gt 0) { $activity = "Tracing TCP port $TracePort. Reproduce the connection attempt now" }
@@ -754,6 +770,12 @@ namespace PktmonNeighbors.V6
             '1207' = 'Receive inspection'
             '1231' = 'Accept inspection'
         }
+        $dropLocations = @{
+            'E0004502' = 'TCP listener inspection'
+            'E0004503' = 'TCP listener inspection'
+            'E0004504' = 'TCP SYN receive inspection'
+            'E0004505' = 'TCP transport inspection'
+        }
         foreach ($packet in ($packets | Group-Object Key)) {
             $observations = @($packet.Group | Sort-Object Appearance)
             $header = $observations | Where-Object { $_.Flow.Contains(':') } | Select-Object -First 1
@@ -767,11 +789,14 @@ namespace PktmonNeighbors.V6
                 if ($componentName) { $component = "$component ($componentName)" }
                 $direction = $directions[$observation.Direction]
                 $line = '  #{0} {1} {2}, edge {3}' -f $observation.Appearance, $direction, $component, $observation.Edge
-                if ($observation.DropLocation -ne 0 -or $observation.DropReason -ne 0) {
+                if ($observation.DropLocation -ne 0) {
                     $dropObserved = $true
                     $reason = $dropReasons[[string] $observation.DropReason]
                     if ($reason) { $reason = "$reason " }
-                    $line += ' | DROP: {0}(reason {1}, location 0x{2:X8})' -f $reason, $observation.DropReason, $observation.DropLocation
+                    $locationCode = '{0:X8}' -f $observation.DropLocation
+                    $location = $dropLocations[$locationCode]
+                    if ($location) { $location = "$location " }
+                    $line += ' | DROP: {0}(location 0x{1}, {2}reason {3})' -f $location, $locationCode, $reason, $observation.DropReason
                 }
                 Write-Host $line
             }
