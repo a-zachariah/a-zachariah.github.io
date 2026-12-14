@@ -27,7 +27,7 @@ param(
     }
 
     # PowerShell cannot replace an Add-Type definition in an existing process.
-    if (-not ('PktmonNeighbors.V3.Capture' -as [type])) {
+    if (-not ('PktmonNeighbors.V4.Capture' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Concurrent;
@@ -35,7 +35,7 @@ using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
 
-namespace PktmonNeighbors.V3
+namespace PktmonNeighbors.V4
 {
     public sealed class Neighbor
     {
@@ -44,6 +44,8 @@ namespace PktmonNeighbors.V3
         public string Chassis { get; internal set; }
         public string Port { get; internal set; }
         public string PortDescription { get; internal set; }
+        public int? PortVlanId { get; internal set; }
+        public string VoiceVlan { get; internal set; }
         public string ManagementIP { get; internal set; }
         public string SourceMAC { get; internal set; }
         public int Component { get; internal set; }
@@ -213,10 +215,42 @@ namespace PktmonNeighbors.V3
                             frame[p] >= 2 && frame[p] <= length - 1)
                             neighbor.ManagementIP = Address(frame, p + 2, frame[p] - 1, frame[p + 1]);
                         break;
+                    case 127:
+                        ReadLldpVlan(frame, p, length, neighbor);
+                        break;
                 }
                 p += length;
             }
             return null;
+        }
+
+        private static void ReadLldpVlan(byte[] frame, int p, int length, Neighbor neighbor)
+        {
+            // IEEE 802.1 Port VLAN ID (00-80-C2, subtype 1).
+            if (length == 6 && U16(frame, p) == 0x0080 && U16(frame, p + 2) == 0xc201)
+            {
+                int pvid = U16(frame, p + 4);
+                if (pvid >= 1 && pvid <= 4094)
+                    neighbor.PortVlanId = pvid;
+                return;
+            }
+
+            // LLDP-MED Network Policy (00-12-BB, subtype 2), application 1 (voice).
+            if (length != 8 || U16(frame, p) != 0x0012 || U16(frame, p + 2) != 0xbb02 ||
+                frame[p + 4] != 1 || (frame[p + 5] & 0x80) != 0)
+                return;
+
+            if ((frame[p + 5] & 0x40) == 0)
+            {
+                neighbor.VoiceVlan = "Untagged";
+                return;
+            }
+
+            int vid = (U16(frame, p + 5) >> 1) & 0x0fff;
+            if (vid == 0)
+                neighbor.VoiceVlan = "Priority tagged";
+            else if (vid <= 4094)
+                neighbor.VoiceVlan = vid + " (tagged)";
         }
 
         private static string ReadCdp(byte[] frame, int p, int end, Neighbor neighbor)
@@ -451,7 +485,7 @@ namespace PktmonNeighbors.V3
     }
 
     $counts = @{ CDP = 0; LLDP = 0 }
-    $capture = [PktmonNeighbors.V3.Capture]::new()
+    $capture = [PktmonNeighbors.V4.Capture]::new()
     try {
         if ($ScanSeconds -gt 0) {
             $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -541,6 +575,8 @@ namespace PktmonNeighbors.V3
             Device = $device
             Port = $_.Port
             'Port Description' = $_.PortDescription
+            'Port VLAN' = $_.PortVlanId
+            'Voice VLAN' = $_.VoiceVlan
             ManagementIP = $_.ManagementIP
             SourceMAC = $_.SourceMAC
         }
