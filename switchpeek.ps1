@@ -1,11 +1,13 @@
 # Run in an elevated Windows PowerShell console or Windows Terminal.
 param(
     [ValidateRange(0, 86400)]
-    [int] $ScanSeconds = 0
+    [int] $ScanSeconds = 0,
+    [ValidateRange(0, 65535)]
+    [int] $TracePort = 0
 )
 
 & {
-    param([int] $ScanSeconds)
+    param([int] $ScanSeconds, [int] $TracePort)
     $ErrorActionPreference = 'Stop'
     if ($env:OS -ne 'Windows_NT') {
         throw 'This scanner requires Windows with the Pktmon streaming API.'
@@ -27,7 +29,7 @@ param(
     }
 
     # PowerShell cannot replace an Add-Type definition in an existing process.
-    if (-not ('PktmonNeighbors.V5.Capture' -as [type])) {
+    if (-not ('PktmonNeighbors.V6.Capture' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Concurrent;
@@ -35,7 +37,7 @@ using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
 
-namespace PktmonNeighbors.V5
+namespace PktmonNeighbors.V6
 {
     public sealed class Neighbor
     {
@@ -53,11 +55,110 @@ namespace PktmonNeighbors.V5
         public string Key { get; internal set; }
     }
 
+    public sealed class PacketObservation
+    {
+        public string Key { get; internal set; }
+        public string Flow { get; internal set; }
+        public string Flags { get; internal set; }
+        public int Appearance { get; internal set; }
+        public int Component { get; internal set; }
+        public int Edge { get; internal set; }
+        public int Direction { get; internal set; }
+        public uint DropReason { get; internal set; }
+        public uint DropLocation { get; internal set; }
+    }
+
     public static class Decoder
     {
         private static int U16(byte[] frame, int p)
         {
             return (frame[p] << 8) | frame[p + 1];
+        }
+
+        public static PacketObservation ReadTcp(byte[] frame, int packetType, int port)
+        {
+            int p = 0;
+            if (packetType == 1)
+            {
+                if (frame.Length < 14) return null;
+                int etherType = U16(frame, 12);
+                p = 14;
+                while (etherType == 0x8100 || etherType == 0x88a8 || etherType == 0x9100)
+                {
+                    if (frame.Length - p < 4) return null;
+                    etherType = U16(frame, p + 2);
+                    p += 4;
+                }
+                if (etherType != 0x0800 && etherType != 0x86dd) return null;
+            }
+
+            IPAddress source = null;
+            IPAddress destination = null;
+            int end = frame.Length;
+            if (packetType != 4) // TCP payloads start directly at the TCP header.
+            {
+                if ((packetType != 1 && packetType != 3) || frame.Length <= p) return null;
+                int version = frame[p] >> 4;
+                if (version == 4)
+                {
+                    if (end - p < 20 || frame[p + 9] != 6 || (U16(frame, p + 6) & 0x1fff) != 0)
+                        return null;
+                    int headerLength = (frame[p] & 15) * 4;
+                    if (headerLength < 20) return null;
+                    end = Math.Min(end, p + U16(frame, p + 2));
+                    source = new IPAddress(new byte[] { frame[p + 12], frame[p + 13], frame[p + 14], frame[p + 15] });
+                    destination = new IPAddress(new byte[] { frame[p + 16], frame[p + 17], frame[p + 18], frame[p + 19] });
+                    p += headerLength;
+                }
+                else if (version == 6)
+                {
+                    if (end - p < 40) return null;
+                    int next = frame[p + 6];
+                    end = Math.Min(end, p + 40 + U16(frame, p + 4));
+                    byte[] address = new byte[16];
+                    Array.Copy(frame, p + 8, address, 0, 16);
+                    source = new IPAddress(address);
+                    Array.Copy(frame, p + 24, address, 0, 16);
+                    destination = new IPAddress(address);
+                    p += 40;
+                    while (next != 6)
+                    {
+                        if (end - p < 8) return null;
+                        int size;
+                        switch (next)
+                        {
+                            case 0: case 43: case 60:
+                                size = (frame[p + 1] + 1) * 8;
+                                break;
+                            case 44:
+                                if ((U16(frame, p + 2) & 0xfff8) != 0) return null;
+                                size = 8;
+                                break;
+                            case 51:
+                                size = (frame[p + 1] + 2) * 4;
+                                break;
+                            default: return null;
+                        }
+                        next = frame[p];
+                        p += size;
+                    }
+                }
+                else return null;
+            }
+
+            if (end - p < 20 || (frame[p + 12] >> 4) < 5) return null;
+            int from = U16(frame, p);
+            int to = U16(frame, p + 2);
+            if (from != port && to != port) return null;
+
+            int flags = frame[p + 13];
+            string flagNames = ((flags & 2) != 0 ? "SYN " : "") + ((flags & 16) != 0 ? "ACK " : "") +
+                ((flags & 4) != 0 ? "RST " : "") + ((flags & 1) != 0 ? "FIN " : "");
+            return new PacketObservation {
+                Flow = source == null ? from + " -> " + to :
+                    new IPEndPoint(source, from) + " -> " + new IPEndPoint(destination, to),
+                Flags = flagNames.TrimEnd()
+            };
         }
 
         private static string DisplayText(byte[] frame, int p, int length)
@@ -316,6 +417,10 @@ namespace PktmonNeighbors.V5
         private const string Library = "PktMonApi.dll";
         private readonly DataCallback onData;
         private readonly EventCallback onEvent;
+        private readonly int tracePort;
+        private readonly ConcurrentQueue<PacketObservation> packets = new ConcurrentQueue<PacketObservation>();
+        private int packetObservations;
+        private volatile bool traceIncomplete;
         private readonly ConcurrentDictionary<string, Neighbor> neighbors =
             new ConcurrentDictionary<string, Neighbor>(StringComparer.Ordinal);
         private IntPtr monitor;
@@ -325,6 +430,8 @@ namespace PktmonNeighbors.V5
         private volatile bool failed;
 
         public bool Failed { get { return failed; } }
+        public bool TraceIncomplete { get { return traceIncomplete; } }
+        public PacketObservation[] TraceSnapshot() { return packets.ToArray(); }
         public Neighbor[] Snapshot()
         {
             return new System.Collections.Generic.List<Neighbor>(neighbors.Values).ToArray();
@@ -368,14 +475,15 @@ namespace PktmonNeighbors.V5
         [DllImport(Library, ExactSpelling = true)]
         private static extern void PacketMonitorUninitialize(IntPtr handle);
 
-        public Capture()
+        public Capture(int tracePort)
         {
+            this.tracePort = tracePort;
             onData = Receive;
             onEvent = HandleEvent;
             try
             {
                 Check(PacketMonitorInitialize(0x00010000, IntPtr.Zero, out monitor), "Initialize Pktmon");
-                Check(PacketMonitorCreateLiveSession(monitor, "Neighbor scan " + Guid.NewGuid(), out session), "Create Pktmon session");
+                Check(PacketMonitorCreateLiveSession(monitor, "SwitchPeek " + Guid.NewGuid(), out session), "Create Pktmon session");
                 StreamConfiguration settings = new StreamConfiguration {
                     OnData = onData, OnEvent = onEvent, BufferMultiplier = 10, TruncationSize = 2048
                 };
@@ -420,10 +528,18 @@ namespace PktmonNeighbors.V5
                     return;
 
                 IntPtr metadata = IntPtr.Add(data.Data, (int)data.MetadataOffset);
+                IntPtr packet = IntPtr.Add(data.Data, (int)data.PacketOffset);
+                if (tracePort != 0)
+                {
+                    if (data.MissedReads != 0 || data.MissedWrites != 0)
+                        traceIncomplete = true;
+                    if (data.DataSize - data.MetadataOffset >= 32)
+                        ReceiveTrace(metadata, packet, (int)data.PacketLength);
+                    return;
+                }
                 if (Marshal.ReadInt16(metadata, 12) != 3 || Marshal.ReadInt16(metadata, 14) != 1)
                     return;
                 int component = (ushort)Marshal.ReadInt16(metadata, 16);
-                IntPtr packet = IntPtr.Add(data.Data, (int)data.PacketOffset);
                 if (!IsDiscoveryDestination(packet))
                     return;
 
@@ -438,6 +554,33 @@ namespace PktmonNeighbors.V5
                 // Managed exceptions must not cross the native callback boundary.
                 failed = true;
             }
+        }
+
+        private void ReceiveTrace(IntPtr metadata, IntPtr packet, int length)
+        {
+            int packetType = (ushort)Marshal.ReadInt16(metadata, 14);
+            if (packetType != 1 && packetType != 3 && packetType != 4) return;
+            byte[] frame = new byte[length];
+            Marshal.Copy(packet, frame, 0, length);
+            PacketObservation observation = Decoder.ReadTcp(frame, packetType, tracePort);
+            if (observation == null) return;
+
+            if (System.Threading.Interlocked.Increment(ref packetObservations) > 2048)
+            {
+                traceIncomplete = true;
+                return;
+            }
+
+            // Pktmon identifies each packet by its group ID and packet number.
+            observation.Key = Marshal.ReadInt64(metadata, 0).ToString("X16") + "/" +
+                (ushort)Marshal.ReadInt16(metadata, 8);
+            observation.Appearance = (ushort)Marshal.ReadInt16(metadata, 10);
+            observation.Direction = (ushort)Marshal.ReadInt16(metadata, 12);
+            observation.Component = (ushort)Marshal.ReadInt16(metadata, 16);
+            observation.Edge = (ushort)Marshal.ReadInt16(metadata, 18);
+            observation.DropReason = unchecked((uint)Marshal.ReadInt32(metadata, 24));
+            observation.DropLocation = unchecked((uint)Marshal.ReadInt32(metadata, 28));
+            packets.Enqueue(observation);
         }
 
         private static bool IsDiscoveryDestination(IntPtr packet)
@@ -493,26 +636,35 @@ namespace PktmonNeighbors.V5
 '@
     }
 
-    if ($ScanSeconds -eq 0) {
-        Write-Host 'Press Space to scan. Press Esc to exit.'
+    if ($ScanSeconds -eq 0 -and $TracePort -eq 0) {
+        Write-Host 'Press Space to scan for CDP/LLDP, T to trace a TCP port, or Esc to exit.'
         do {
             $key = [Console]::ReadKey($true).Key
             if ($key -eq [ConsoleKey]::Escape) { return }
-        } until ($key -eq [ConsoleKey]::Spacebar)
+        } until ($key -eq [ConsoleKey]::Spacebar -or $key -eq [ConsoleKey]::T)
+
+        if ($key -eq [ConsoleKey]::T) {
+            if (-not [int]::TryParse((Read-Host 'TCP port to trace'), [ref] $TracePort) -or
+                $TracePort -lt 1 -or $TracePort -gt 65535) {
+                throw 'Enter a TCP port from 1 to 65535.'
+            }
+        }
     }
 
     $counts = @{ CDP = 0; LLDP = 0 }
-    $capture = [PktmonNeighbors.V5.Capture]::new()
+    $capture = [PktmonNeighbors.V6.Capture]::new($TracePort)
     try {
+        $activity = 'Scanning for CDP and LLDP'
+        if ($TracePort -gt 0) { $activity = "Tracing TCP port $TracePort. Reproduce the connection attempt now" }
         if ($ScanSeconds -gt 0) {
             $timer = [Diagnostics.Stopwatch]::StartNew()
-            Write-Host "Scanning for CDP and LLDP for $ScanSeconds seconds."
+            Write-Host "$activity ($ScanSeconds seconds)."
         }
         else {
             # Allow the starting Space press and any auto-repeat to settle.
             # Some remote terminals forward key-down events only.
             $spaceQuietTime = [Diagnostics.Stopwatch]::StartNew()
-            Write-Host 'Scanning for CDP and LLDP. Press Space to stop.'
+            Write-Host "$activity. Press Space to stop."
         }
 
         do {
@@ -531,14 +683,16 @@ namespace PktmonNeighbors.V5
 
             if ($stopping) { $capture.Stop() }
 
-            $neighbors = $capture.Snapshot()
-            foreach ($protocol in @('CDP', 'LLDP')) {
-                $count = @($neighbors | Where-Object Protocol -eq $protocol | Group-Object Key).Count
-                if ($count -gt $counts[$protocol]) {
-                    $noun = 'neighbors'
-                    if ($count -eq 1) { $noun = 'neighbor' }
-                    Write-Host "$count $protocol $noun found"
-                    $counts[$protocol] = $count
+            if ($TracePort -eq 0) {
+                $neighbors = $capture.Snapshot()
+                foreach ($protocol in @('CDP', 'LLDP')) {
+                    $count = @($neighbors | Where-Object Protocol -eq $protocol | Group-Object Key).Count
+                    if ($count -gt $counts[$protocol]) {
+                        $noun = 'neighbors'
+                        if ($count -eq 1) { $noun = 'neighbor' }
+                        Write-Host "$count $protocol $noun found"
+                        $counts[$protocol] = $count
+                    }
                 }
             }
 
@@ -554,7 +708,7 @@ namespace PktmonNeighbors.V5
     }
 
     $neighbors = $capture.Snapshot()
-    if ($neighbors.Length -eq 0) {
+    if ($TracePort -eq 0 -and $neighbors.Length -eq 0) {
         Write-Host 'No CDP or LLDP neighbors found. The switch may need more time to send an advertisement.'
         return
     }
@@ -563,8 +717,13 @@ namespace PktmonNeighbors.V5
     $pktmon = Join-Path ([Environment]::SystemDirectory) 'pktmon.exe'
     if (Test-Path -LiteralPath $pktmon) {
         try {
-            foreach ($line in (& $pktmon list 2>$null)) {
+            $listArgs = @('list')
+            if ($TracePort -gt 0) { $listArgs += '--all' }
+            foreach ($line in (& $pktmon @listArgs 2>$null)) {
                 if ($line -match '^\s*(\d+)\s+(?:[\da-f]{2}[:-]){5}[\da-f]{2}\s+(.+?)\s*$') {
+                    $adapters[[int]$Matches[1]] = $Matches[2]
+                }
+                elseif ($TracePort -gt 0 -and $line -match '^\s*(\d+)\s+(\S+\.sys)\b\s*(.*)$') {
                     $adapters[[int]$Matches[1]] = $Matches[2]
                 }
             }
@@ -572,6 +731,55 @@ namespace PktmonNeighbors.V5
         catch {
             Write-Verbose "Could not look up Pktmon adapter names. $_"
         }
+    }
+
+    if ($TracePort -gt 0) {
+        if ($capture.TraceIncomplete) {
+            Write-Warning 'The trace missed observations or reached its 2048-observation limit.'
+        }
+
+        $packets = $capture.TraceSnapshot()
+        if ($packets.Length -eq 0) {
+            Write-Host "No TCP packets matching port $TracePort were observed on this Windows endpoint."
+            return
+        }
+
+        $directions = @('Unknown', 'In', 'Out', 'Rx', 'Tx', 'Ingress', 'Egress')
+        $dropReasons = @{
+            '0' = 'Unknown'
+            '8' = 'Filtered'
+            '12' = 'Failed security policy'
+            '1203' = 'Invalid checksum'
+            '1204' = 'Transport endpoint not found'
+            '1207' = 'Receive inspection'
+            '1231' = 'Accept inspection'
+        }
+        foreach ($packet in ($packets | Group-Object Key)) {
+            $observations = @($packet.Group | Sort-Object Appearance)
+            $header = $observations | Where-Object { $_.Flow.Contains(':') } | Select-Object -First 1
+            if (-not $header) { $header = $observations[0] }
+            Write-Host ''
+            Write-Host ('TCP {0} {1} [{2}]' -f $header.Flow, $header.Flags, $packet.Name)
+            $dropObserved = $false
+            foreach ($observation in $observations) {
+                $componentName = $adapters[$observation.Component]
+                $component = 'component {0}' -f $observation.Component
+                if ($componentName) { $component = "$component ($componentName)" }
+                $direction = $directions[$observation.Direction]
+                $line = '  #{0} {1} {2}, edge {3}' -f $observation.Appearance, $direction, $component, $observation.Edge
+                if ($observation.DropLocation -ne 0 -or $observation.DropReason -ne 0) {
+                    $dropObserved = $true
+                    $reason = $dropReasons[[string] $observation.DropReason]
+                    if ($reason) { $reason = "$reason " }
+                    $line += ' | DROP: {0}(reason {1}, location 0x{2:X8})' -f $reason, $observation.DropReason, $observation.DropLocation
+                }
+                Write-Host $line
+            }
+            if (-not $dropObserved) {
+                Write-Host ('  Last seen: {0}. No drop reported for this packet.' -f $component)
+            }
+        }
+        return
     }
 
     $uniqueNeighbors = $neighbors | Group-Object Key | ForEach-Object {
@@ -615,4 +823,4 @@ namespace PktmonNeighbors.V5
             }
         }
     }
-} -ScanSeconds $ScanSeconds
+} -ScanSeconds $ScanSeconds -TracePort $TracePort
