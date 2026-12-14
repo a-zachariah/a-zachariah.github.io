@@ -27,7 +27,7 @@ param(
     }
 
     # PowerShell cannot replace an Add-Type definition in an existing process.
-    if (-not ('PktmonNeighbors.V2.Capture' -as [type])) {
+    if (-not ('PktmonNeighbors.V3.Capture' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Concurrent;
@@ -35,7 +35,7 @@ using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
 
-namespace PktmonNeighbors.V2
+namespace PktmonNeighbors.V3
 {
     public sealed class Neighbor
     {
@@ -43,6 +43,7 @@ namespace PktmonNeighbors.V2
         public string Device { get; internal set; }
         public string Chassis { get; internal set; }
         public string Port { get; internal set; }
+        public string PortDescription { get; internal set; }
         public string ManagementIP { get; internal set; }
         public string SourceMAC { get; internal set; }
         public int Component { get; internal set; }
@@ -200,6 +201,9 @@ namespace PktmonNeighbors.V2
                     case 3:
                         if (length != 2 || U16(frame, p) == 0) return null;
                         ttlPresent = true;
+                        break;
+                    case 4:
+                        neighbor.PortDescription = DisplayText(frame, p, length);
                         break;
                     case 5:
                         neighbor.Device = DisplayText(frame, p, length);
@@ -447,7 +451,7 @@ namespace PktmonNeighbors.V2
     }
 
     $counts = @{ CDP = 0; LLDP = 0 }
-    $capture = [PktmonNeighbors.V2.Capture]::new()
+    $capture = [PktmonNeighbors.V3.Capture]::new()
     try {
         if ($ScanSeconds -gt 0) {
             $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -536,6 +540,7 @@ namespace PktmonNeighbors.V2
             Adapter = $adapter
             Device = $device
             Port = $_.Port
+            'Port Description' = $_.PortDescription
             ManagementIP = $_.ManagementIP
             SourceMAC = $_.SourceMAC
         }
